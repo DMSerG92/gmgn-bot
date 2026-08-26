@@ -12,6 +12,7 @@ Telegram-бот (webhook-версия для Render.com, бесплатный т
 """
 
 import os
+import time
 import logging
 import requests
 from flask import Flask, request
@@ -42,7 +43,27 @@ PLATFORM_TO_GMGN = {
 }
 
 
-MAX_CANDIDATES = 5
+MAX_CANDIDATES = 3          # сколько кандидатов максимум проверяем
+CACHE_TTL_SECONDS = 600      # 10 минут — снижает число повторных запросов к CoinGecko
+
+_search_cache = {}   # ticker -> (timestamp, candidates)
+_platform_cache = {}  # coin_id -> (timestamp, addresses)
+
+
+def _cached_get(url, params=None, timeout=10, retries=1):
+    """GET с одним повтором при 429 (rate limit) и небольшой паузой."""
+    last_exc = None
+    for attempt in range(retries + 1):
+        resp = requests.get(url, params=params, timeout=timeout)
+        if resp.status_code == 429:
+            last_exc = requests.exceptions.HTTPError("429 Too Many Requests", response=resp)
+            if attempt < retries:
+                time.sleep(1.5)
+                continue
+            raise last_exc
+        resp.raise_for_status()
+        return resp
+    raise last_exc
 
 # Суффиксы валют/пар, которые скринеры часто приклеивают к тикеру
 # (например HEIUSDT, BTCUSD, ETHBUSD). Порядок важен — сначала длинные.
@@ -100,11 +121,15 @@ def send_photo(chat_id, photo_url, caption):
 
 def find_coin_candidates(ticker: str):
     """Ищем совпадения по тикеру ИЛИ по названию, сортируем по релевантности и капитализации."""
-    resp = requests.get(COINGECKO_SEARCH, params={"query": ticker}, timeout=10)
-    resp.raise_for_status()
+    query = ticker.lower()
+
+    cached = _search_cache.get(query)
+    if cached and time.time() - cached[0] < CACHE_TTL_SECONDS:
+        return cached[1]
+
+    resp = _cached_get(COINGECKO_SEARCH, params={"query": ticker})
     coins = resp.json().get("coins", [])
 
-    query = ticker.lower()
     scored = []
     for c in coins:
         symbol = (c.get("symbol") or "").lower()
@@ -121,12 +146,19 @@ def find_coin_candidates(ticker: str):
         scored.append((relevance, rank, c))
 
     scored.sort(key=lambda x: (x[0], x[1]))
-    return [c for _, _, c in scored[:MAX_CANDIDATES]]
+    result = [c for _, _, c in scored[:MAX_CANDIDATES]]
+
+    _search_cache[query] = (time.time(), result)
+    return result
 
 
 def get_platforms(coin_id: str):
     """Адреса контрактов токена по всем сетям (без лишних деталей — экономим запрос)."""
-    resp = requests.get(
+    cached = _platform_cache.get(coin_id)
+    if cached and time.time() - cached[0] < CACHE_TTL_SECONDS:
+        return cached[1]
+
+    resp = _cached_get(
         COINGECKO_COIN.format(id=coin_id),
         params={
             "localization": "false",
@@ -135,9 +167,7 @@ def get_platforms(coin_id: str):
             "community_data": "false",
             "developer_data": "false",
         },
-        timeout=10,
     )
-    resp.raise_for_status()
     platforms = resp.json().get("platforms", {}) or {}
     result = []
     for platform_id, address in platforms.items():
@@ -146,6 +176,8 @@ def get_platforms(coin_id: str):
         gmgn_chain = PLATFORM_TO_GMGN.get(platform_id)
         if gmgn_chain:
             result.append((gmgn_chain, address))
+
+    _platform_cache[coin_id] = (time.time(), result)
     return result
 
 
@@ -177,6 +209,12 @@ def webhook():
         if not candidates and ticker != text.strip().upper():
             # на случай, если отсечение суффикса случайно испортило реальный тикер
             candidates = find_coin_candidates(text.strip())
+    except requests.exceptions.HTTPError as e:
+        if getattr(e.response, "status_code", None) == 429:
+            send_message(chat_id, "CoinGecko временно ограничил запросы. Подожди 30-60 секунд и попробуй снова.")
+        else:
+            send_message(chat_id, f"Ошибка запроса к CoinGecko: {e}")
+        return "ok"
     except requests.RequestException as e:
         send_message(chat_id, f"Ошибка запроса к CoinGecko: {e}")
         return "ok"
@@ -185,21 +223,33 @@ def webhook():
         send_message(chat_id, "Ничего не найдено по такому тикеру.")
         return "ok"
 
-    # Собираем только те совпадения, у которых реально есть адрес контракта
+    # Идём по кандидатам по релевантности и останавливаемся на первом, у кого есть адрес
     lines = []
+    rate_limited = False
     for coin in candidates:
         try:
             addresses = get_platforms(coin["id"])
+        except requests.exceptions.HTTPError as e:
+            if getattr(e.response, "status_code", None) == 429:
+                rate_limited = True
+                break
+            addresses = []
         except requests.RequestException:
             addresses = []
+
         if not addresses:
             continue
+
         symbol = (coin.get("symbol") or "").upper()
         for chain, address in addresses:
             lines.append(f"{symbol} [{chain}]: https://gmgn.ai/{chain}/token/{address}")
+        break  # нашли адрес — дальше не проверяем, чтобы не тратить лишние запросы
 
     if not lines:
-        send_message(chat_id, "Адрес контракта не найден.")
+        if rate_limited:
+            send_message(chat_id, "CoinGecko временно ограничил запросы. Подожди 30-60 секунд и попробуй снова.")
+        else:
+            send_message(chat_id, "Адрес контракта не найден.")
         return "ok"
 
     send_message(chat_id, "\n".join(lines))
