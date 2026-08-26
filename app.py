@@ -153,35 +153,24 @@ def webhook():
         send_message(chat_id, "Ничего не найдено по такому тикеру.")
         return "ok"
 
+    # Собираем только те совпадения, у которых реально есть адрес контракта
+    lines = []
     for coin in candidates:
-        name = coin.get("name", "?")
-        symbol = (coin.get("symbol") or "").upper()
-        rank = coin.get("market_cap_rank")
-        image = coin.get("large") or coin.get("thumb")
-        rank_line = f"#{rank} по капитализации" if rank else "вне топ-рейтинга по капитализации"
-
         try:
             addresses = get_platforms(coin["id"])
         except requests.RequestException:
             addresses = []
+        if not addresses:
+            continue
+        symbol = (coin.get("symbol") or "").upper()
+        for chain, address in addresses:
+            lines.append(f"{symbol} [{chain}]: https://gmgn.ai/{chain}/token/{address}")
 
-        if addresses:
-            links = "\n".join(
-                f"{chain}: https://gmgn.ai/{chain}/token/{address}" for chain, address in addresses
-            )
-            caption = f"{name} ({symbol}) — {rank_line}\n\n{links}"
-        else:
-            caption = (
-                f"{name} ({symbol}) — {rank_line}\n\n"
-                "Адрес контракта не найден в CoinGecko (возможно, это монета "
-                "без смарт-контракта, вроде BTC)."
-            )
+    if not lines:
+        send_message(chat_id, "Адрес контракта не найден.")
+        return "ok"
 
-        if image:
-            send_photo(chat_id, image, caption)
-        else:
-            send_message(chat_id, caption)
-
+    send_message(chat_id, "\n".join(lines))
     return "ok"
 
 
