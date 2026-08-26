@@ -42,6 +42,9 @@ PLATFORM_TO_GMGN = {
 }
 
 
+MAX_CANDIDATES = 5
+
+
 def send_message(chat_id, text):
     try:
         requests.post(
@@ -53,19 +56,62 @@ def send_message(chat_id, text):
         log.exception("Failed to send message")
 
 
+def send_photo(chat_id, photo_url, caption):
+    try:
+        resp = requests.post(
+            f"{TELEGRAM_API}/sendPhoto",
+            json={"chat_id": chat_id, "photo": photo_url, "caption": caption},
+            timeout=15,
+        )
+        if not resp.ok:
+            # у некоторых монет битые/недоступные иконки — просто шлём текстом
+            send_message(chat_id, caption)
+    except requests.RequestException:
+        log.exception("Failed to send photo")
+        send_message(chat_id, caption)
+
+
 def find_coin_candidates(ticker: str):
+    """Ищем совпадения по тикеру ИЛИ по названию, сортируем по релевантности и капитализации."""
     resp = requests.get(COINGECKO_SEARCH, params={"query": ticker}, timeout=10)
     resp.raise_for_status()
     coins = resp.json().get("coins", [])
-    exact = [c for c in coins if c.get("symbol", "").lower() == ticker.lower()]
-    return exact or coins[:5]
+
+    query = ticker.lower()
+    scored = []
+    for c in coins:
+        symbol = (c.get("symbol") or "").lower()
+        name = (c.get("name") or "").lower()
+        if symbol == query:
+            relevance = 0  # точное совпадение по тикеру — приоритет
+        elif name == query:
+            relevance = 1  # точное совпадение по названию
+        elif query in symbol or query in name:
+            relevance = 2  # частичное совпадение
+        else:
+            relevance = 3
+        rank = c.get("market_cap_rank") or 10**9  # без ранга — в конец списка
+        scored.append((relevance, rank, c))
+
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [c for _, _, c in scored[:MAX_CANDIDATES]]
 
 
-def get_addresses_for_coin(coin_id: str):
-    resp = requests.get(COINGECKO_COIN.format(id=coin_id), timeout=10)
+def get_platforms(coin_id: str):
+    """Адреса контрактов токена по всем сетям (без лишних деталей — экономим запрос)."""
+    resp = requests.get(
+        COINGECKO_COIN.format(id=coin_id),
+        params={
+            "localization": "false",
+            "tickers": "false",
+            "market_data": "false",
+            "community_data": "false",
+            "developer_data": "false",
+        },
+        timeout=10,
+    )
     resp.raise_for_status()
-    data = resp.json()
-    platforms = data.get("platforms", {}) or {}
+    platforms = resp.json().get("platforms", {}) or {}
     result = []
     for platform_id, address in platforms.items():
         if not address:
@@ -73,7 +119,7 @@ def get_addresses_for_coin(coin_id: str):
         gmgn_chain = PLATFORM_TO_GMGN.get(platform_id)
         if gmgn_chain:
             result.append((gmgn_chain, address))
-    return result, data.get("name", coin_id), data.get("symbol", "").upper()
+    return result
 
 
 @app.route(WEBHOOK_PATH, methods=["POST"])
@@ -107,26 +153,34 @@ def webhook():
         send_message(chat_id, "Ничего не найдено по такому тикеру.")
         return "ok"
 
-    any_sent = False
     for coin in candidates:
-        try:
-            addresses, name, symbol = get_addresses_for_coin(coin["id"])
-        except requests.RequestException:
-            continue
-        if not addresses:
-            continue
-        lines = [f"🔎 {name} ({symbol})"]
-        for chain, address in addresses:
-            lines.append(f"{chain}: https://gmgn.ai/{chain}/token/{address}")
-        send_message(chat_id, "\n".join(lines))
-        any_sent = True
+        name = coin.get("name", "?")
+        symbol = (coin.get("symbol") or "").upper()
+        rank = coin.get("market_cap_rank")
+        image = coin.get("large") or coin.get("thumb")
+        rank_line = f"#{rank} по капитализации" if rank else "вне топ-рейтинга по капитализации"
 
-    if not any_sent:
-        send_message(
-            chat_id,
-            "Токен найден, но у него нет адреса контракта в базе CoinGecko "
-            "(например, это монета без смарт-контракта вроде BTC).",
-        )
+        try:
+            addresses = get_platforms(coin["id"])
+        except requests.RequestException:
+            addresses = []
+
+        if addresses:
+            links = "\n".join(
+                f"{chain}: https://gmgn.ai/{chain}/token/{address}" for chain, address in addresses
+            )
+            caption = f"{name} ({symbol}) — {rank_line}\n\n{links}"
+        else:
+            caption = (
+                f"{name} ({symbol}) — {rank_line}\n\n"
+                "Адрес контракта не найден в CoinGecko (возможно, это монета "
+                "без смарт-контракта, вроде BTC)."
+            )
+
+        if image:
+            send_photo(chat_id, image, caption)
+        else:
+            send_message(chat_id, caption)
 
     return "ok"
 
