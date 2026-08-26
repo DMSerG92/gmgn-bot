@@ -44,6 +44,33 @@ PLATFORM_TO_GMGN = {
 
 MAX_CANDIDATES = 5
 
+# Суффиксы валют/пар, которые скринеры часто приклеивают к тикеру
+# (например HEIUSDT, BTCUSD, ETHBUSD). Порядок важен — сначала длинные.
+QUOTE_SUFFIXES = [
+    "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI",
+    "USD", "EUR", "GBP", "TRY", "RUB", "UAH",
+    "BTC", "ETH", "BNB",
+]
+
+
+def normalize_ticker(raw: str) -> str:
+    """Приводим тикер из скринера (HEIUSDT, BTC/USDT, eth-usd) к чистому виду (HEI, BTC, ETH)."""
+    t = raw.strip().upper()
+
+    # если есть разделитель пары — берём часть до него
+    for sep in ("/", "-", "_", " "):
+        if sep in t:
+            t = t.split(sep)[0]
+            break
+
+    # иначе пробуем отрезать приклеенную котируемую валюту в конце
+    for suf in QUOTE_SUFFIXES:
+        if t.endswith(suf) and len(t) > len(suf) + 1:  # оставляем минимум 2 символа тикера
+            t = t[: -len(suf)]
+            break
+
+    return t
+
 
 def send_message(chat_id, text):
     try:
@@ -143,8 +170,13 @@ def webhook():
     if not text:
         return "ok"
 
+    ticker = normalize_ticker(text)
+
     try:
-        candidates = find_coin_candidates(text)
+        candidates = find_coin_candidates(ticker)
+        if not candidates and ticker != text.strip().upper():
+            # на случай, если отсечение суффикса случайно испортило реальный тикер
+            candidates = find_coin_candidates(text.strip())
     except requests.RequestException as e:
         send_message(chat_id, f"Ошибка запроса к CoinGecko: {e}")
         return "ok"
