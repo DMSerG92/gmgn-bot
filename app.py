@@ -28,6 +28,7 @@ WEBHOOK_PATH = f"/webhook/{BOT_TOKEN}"
 
 DEXSCREENER_SEARCH = "https://api.dexscreener.com/latest/dex/search"
 BINANCE_FUTURES_EXCHANGE_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
+ASTER_TICKER_PRICE = "https://fapi.asterdex.com/fapi/v1/ticker/price"
 COINGECKO_SEARCH = "https://api.coingecko.com/api/v3/search"
 COINGECKO_COIN = "https://api.coingecko.com/api/v3/coins/{id}"
 
@@ -171,6 +172,42 @@ def strip_binance_multiplier(symbol: str) -> str:
     return symbol
 
 
+def get_aster_price(binance_style_symbol: str):
+    """
+    Текущая цена бессрочного контракта <symbol>USDT на Aster DEX (тот же
+    формат тикеров, что у Binance Futures, включая множители типа 1000BONK).
+    Возвращает None, если такого контракта на Aster нет — это нормально,
+    не все токены там торгуются.
+    """
+    try:
+        resp = requests.get(
+            ASTER_TICKER_PRICE,
+            params={"symbol": f"{binance_style_symbol}USDT"},
+            headers=REQUEST_HEADERS,
+            timeout=8,
+        )
+        if resp.status_code != 200:
+            return None
+        price = resp.json().get("price")
+        return float(price) if price is not None else None
+    except (requests.RequestException, ValueError, TypeError):
+        return None
+
+
+def format_price(usd: float) -> str:
+    if not usd:
+        return "$0"
+    if usd >= 1:
+        formatted = f"{usd:,.4f}".rstrip("0")
+        if formatted.endswith("."):
+            formatted += "0"
+        return f"${formatted}"
+    formatted = f"{usd:.10f}".rstrip("0")
+    if formatted.endswith("."):
+        formatted += "0"
+    return f"${formatted}"
+
+
 def find_pairs(query: str):
     """Ищем DEX-пары по запросу через DexScreener (может кинуть HTTPError 429/403)."""
     q = query.lower()
@@ -282,10 +319,15 @@ def best_token_matches(query: str, pairs: list):
         if not address:
             continue
         liquidity = (p.get("liquidity") or {}).get("usd") or 0
+        try:
+            price_usd = float(p.get("priceUsd")) if p.get("priceUsd") is not None else 0
+        except (ValueError, TypeError):
+            price_usd = 0
         key = (gmgn_chain, address)
         if key not in best or liquidity > best[key]["liquidity"]:
             best[key] = {
                 "liquidity": liquidity,
+                "price_usd": price_usd,
                 "chain": gmgn_chain,
                 "address": address,
                 "symbol": (base.get("symbol") or "").upper(),
@@ -378,6 +420,17 @@ def webhook():
             "либо он уже не торгуется."
         )
 
+    aster_line = ""
+    if source == "dexscreener" and top.get("price_usd"):
+        aster_price = get_aster_price(ticker)
+        if aster_price:
+            gmgn_price = top["price_usd"]
+            diff_pct = (aster_price - gmgn_price) / gmgn_price * 100
+            aster_line = (
+                f"\n\nAster: {format_price(aster_price)} · gmgn/DEX: {format_price(gmgn_price)}"
+                f"\nРасхождение: {diff_pct:+.2f}%"
+            )
+
     # "Настоящая" неоднозначность — когда у второго варианта ликвидность
     # хотя бы 15% от лидера (для CoinGecko-фолбэка, где ликвидности нет,
     # несколько найденных совпадений тоже считаем неоднозначностью).
@@ -390,7 +443,7 @@ def webhook():
         send_message(
             chat_id,
             f"{top['symbol']} [{top['chain']}] · {binance_badge}{source_note}\n"
-            f"https://gmgn.ai/{top['chain']}/token/{top['address']}{low_liq_warning}",
+            f"https://gmgn.ai/{top['chain']}/token/{top['address']}{aster_line}{low_liq_warning}",
         )
         return "ok"
 
