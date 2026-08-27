@@ -62,6 +62,7 @@ CG_PLATFORM_TO_GMGN = {
 MAX_RESULTS = 3               # сколько разных сетей/токенов максимум показываем
 CACHE_TTL_SECONDS = 300        # 5 минут — заметно снижает число запросов при повторных проверках
 BINANCE_CACHE_TTL_SECONDS = 6 * 3600  # список фьючерсов Binance меняется редко
+LOW_LIQUIDITY_USD = 5000       # ниже этого — считаем рынок практически мёртвым
 
 _search_cache = {}  # query -> (timestamp, pairs)
 _binance_futures_cache = {"ts": 0, "bases": set()}  # набор baseAsset всех бессрочных USDT-фьючей
@@ -369,6 +370,14 @@ def webhook():
     binance_badge = "✅ Binance Futures" if is_on_binance_futures else "⚠️ нет на Binance Futures — сверь вручную"
     source_note = "" if source == "dexscreener" else " · через CoinGecko (без данных о ликвидности, сверь вручную)"
 
+    low_liq_warning = ""
+    if source == "dexscreener" and top["liquidity"] < LOW_LIQUIDITY_USD:
+        low_liq_warning = (
+            f"\n⚠️ Очень низкая ликвидность (${top['liquidity']:.0f}) — рынок практически "
+            "мёртв, графика/котировок нормальных не будет. Похоже, это не тот токен, "
+            "либо он уже не торгуется."
+        )
+
     # "Настоящая" неоднозначность — когда у второго варианта ликвидность
     # хотя бы 15% от лидера (для CoinGecko-фолбэка, где ликвидности нет,
     # несколько найденных совпадений тоже считаем неоднозначностью).
@@ -381,7 +390,7 @@ def webhook():
         send_message(
             chat_id,
             f"{top['symbol']} [{top['chain']}] · {binance_badge}{source_note}\n"
-            f"https://gmgn.ai/{top['chain']}/token/{top['address']}",
+            f"https://gmgn.ai/{top['chain']}/token/{top['address']}{low_liq_warning}",
         )
         return "ok"
 
