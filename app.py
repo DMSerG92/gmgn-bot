@@ -136,15 +136,30 @@ def _cached_get(url, params=None, timeout=10, retries=2):
     raise last_exc
 
 
+BINANCE_RETRY_AFTER_FAILURE_SECONDS = 3600  # если Binance недоступен (451/бан IP) — не долбим его каждое сообщение
+
+
 def get_binance_futures_bases():
     """
     Множество всех baseAsset бессрочных USDT-фьючерсов на Binance
     (например {'BTC','ETH','BONK','1000BONK',...}). Кэшируется на 6 часов —
     список меняется редко, а сам эндпоинт публичный и без лимитов для нас.
+
+    На части хостингов (например Render) Binance отдаёт 451 — geo-блок
+    по IP датацентра, это ПОСТОЯННОЕ ограничение, а не временный лимит.
+    В таком случае не пытаемся снова при каждом сообщении, а ждём час.
     """
     now = time.time()
     if now - _binance_futures_cache["ts"] < BINANCE_CACHE_TTL_SECONDS and _binance_futures_cache["bases"]:
         return _binance_futures_cache["bases"]
+
+    if (
+        not _binance_futures_cache["bases"]
+        and now - _binance_futures_cache.get("last_attempt", 0) < BINANCE_RETRY_AFTER_FAILURE_SECONDS
+    ):
+        return _binance_futures_cache["bases"]  # недавно уже не получилось — не пробуем зря
+
+    _binance_futures_cache["last_attempt"] = now
 
     try:
         resp = _cached_get(BINANCE_FUTURES_EXCHANGE_INFO, timeout=10, retries=1)
@@ -159,8 +174,15 @@ def get_binance_futures_bases():
             _binance_futures_cache["ts"] = now
             _binance_futures_cache["bases"] = bases
         return bases
-    except requests.RequestException:
-        log.exception("Failed to fetch Binance Futures exchangeInfo")
+    except requests.exceptions.HTTPError as e:
+        status = getattr(e.response, "status_code", None)
+        if status == 451:
+            log.warning("Binance Futures API недоступен из этого региона/IP (451) — повторим через час")
+        else:
+            log.warning("Binance Futures API вернул ошибку: %s", e)
+        return _binance_futures_cache["bases"]
+    except requests.RequestException as e:
+        log.warning("Не удалось получить Binance Futures exchangeInfo: %s", e)
         return _binance_futures_cache["bases"]  # что было в кэше (может быть пусто) — не валим ответ бота
 
 
