@@ -237,8 +237,13 @@ def coingecko_matches(query: str):
 
     resp = _cached_get(COINGECKO_SEARCH, params={"query": query})
     coins = resp.json().get("coins", [])
-    exact = [c for c in coins if (c.get("symbol") or "").lower() == q]
-    pool = (exact or coins)[:3]  # не больше 3 монет — экономим запросы
+    exact_symbol = [c for c in coins if (c.get("symbol") or "").lower() == q]
+    exact_name = [c for c in coins if (c.get("name") or "").lower() == q]
+    partial = [
+        c for c in coins
+        if q in (c.get("symbol") or "").lower() or q in (c.get("name") or "").lower()
+    ]
+    pool = (exact_symbol or exact_name or partial)[:3]  # НЕ "or coins" — иначе мусор; максимум 3 — экономим запросы
 
     result = []
     for c in pool:
@@ -302,19 +307,34 @@ def get_matches(query: str):
 def best_token_matches(query: str, pairs: list):
     """
     Из всех найденных пар выбираем по одной (самой ликвидной) на каждый
-    уникальный токен+сеть. Сначала пробуем точное совпадение по тикеру,
-    если такого нет — берём всё, что нашлось.
+    уникальный токен+сеть. Порядок фильтров — от строгого к мягкому:
+    1) точное совпадение по тикеру
+    2) точное совпадение по названию
+    3) тикер/название СОДЕРЖИТ запрос как часть
+    Если совпадений нет вообще ни на одном уровне — возвращаем пусто,
+    а НЕ первый попавшийся ликвидный токен (иначе бот подсунет
+    случайный несвязанный токен, как было с AKE вместо ASTER).
     """
     q = query.lower()
-    exact = [p for p in pairs if (p.get("baseToken") or {}).get("symbol", "").lower() == q]
-    pool = exact if exact else pairs
+
+    def _base(p):
+        return p.get("baseToken") or {}
+
+    exact_symbol = [p for p in pairs if _base(p).get("symbol", "").lower() == q]
+    exact_name = [p for p in pairs if _base(p).get("name", "").lower() == q]
+    partial = [
+        p for p in pairs
+        if q in _base(p).get("symbol", "").lower() or q in _base(p).get("name", "").lower()
+    ]
+
+    pool = exact_symbol or exact_name or partial  # НЕ "or pairs" — иначе мусор
 
     best = {}  # (chain, address) -> dict с деталями пары
     for p in pool:
         gmgn_chain = CHAIN_TO_GMGN.get(p.get("chainId"))
         if not gmgn_chain:
             continue
-        base = p.get("baseToken") or {}
+        base = _base(p)
         address = base.get("address")
         if not address:
             continue
@@ -387,6 +407,7 @@ def webhook():
     # если да, заодно понимаем, нужно ли снять множитель (1000BONK -> BONK)
     # перед поиском на DexScreener/gmgn.
     binance_bases = get_binance_futures_bases()
+    binance_check_failed = not binance_bases  # запрос к Binance не удался — не значит "нет такого тикера"
     is_on_binance_futures = ticker in binance_bases
     dex_query = strip_binance_multiplier(ticker) if is_on_binance_futures else ticker
 
@@ -409,7 +430,12 @@ def webhook():
         return "ok"
 
     top = matches[0]
-    binance_badge = "✅ Binance Futures" if is_on_binance_futures else "⚠️ нет на Binance Futures — сверь вручную"
+    if binance_check_failed:
+        binance_badge = "❔ не удалось проверить Binance Futures"
+    elif is_on_binance_futures:
+        binance_badge = "✅ Binance Futures"
+    else:
+        binance_badge = "⚠️ нет на Binance Futures — сверь вручную"
     source_note = "" if source == "dexscreener" else " · через CoinGecko (без данных о ликвидности, сверь вручную)"
 
     low_liq_warning = ""
