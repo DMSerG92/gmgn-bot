@@ -43,7 +43,7 @@ CHAIN_TO_GMGN = {
 }
 
 MAX_RESULTS = 3               # сколько разных сетей/токенов максимум показываем
-CACHE_TTL_SECONDS = 120        # свежие данные важны (цены/новые пары), кэш короткий
+CACHE_TTL_SECONDS = 300        # 5 минут — заметно снижает число запросов при повторных проверках
 
 _search_cache = {}  # query -> (timestamp, pairs)
 
@@ -84,15 +84,26 @@ def send_message(chat_id, text):
         log.exception("Failed to send message")
 
 
-def _cached_get(url, params=None, timeout=10, retries=1):
-    """GET с одним повтором при 429 (rate limit) и небольшой паузой."""
+REQUEST_HEADERS = {
+    # Без "браузерного" User-Agent DexScreener/Cloudflare нередко режет
+    # запросы как бота — это чаще реальная причина 429/403, чем сам лимит.
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+}
+
+
+def _cached_get(url, params=None, timeout=10, retries=2):
+    """GET с повторами при 429/403 (rate limit / анти-бот блок) и растущей паузой."""
     last_exc = None
     for attempt in range(retries + 1):
-        resp = requests.get(url, params=params, timeout=timeout)
-        if resp.status_code == 429:
-            last_exc = requests.exceptions.HTTPError("429 Too Many Requests", response=resp)
+        resp = requests.get(url, params=params, headers=REQUEST_HEADERS, timeout=timeout)
+        if resp.status_code in (429, 403):
+            last_exc = requests.exceptions.HTTPError(f"{resp.status_code} blocked", response=resp)
             if attempt < retries:
-                time.sleep(1.0)
+                time.sleep(1.5 * (attempt + 1))  # 1.5s, 3s, ...
                 continue
             raise last_exc
         resp.raise_for_status()
