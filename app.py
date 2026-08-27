@@ -124,7 +124,7 @@ def best_token_matches(query: str, pairs: list):
     exact = [p for p in pairs if (p.get("baseToken") or {}).get("symbol", "").lower() == q]
     pool = exact if exact else pairs
 
-    best = {}  # (chain, address) -> (liquidity_usd, chain, address, symbol)
+    best = {}  # (chain, address) -> dict с деталями пары
     for p in pool:
         gmgn_chain = CHAIN_TO_GMGN.get(p.get("chainId"))
         if not gmgn_chain:
@@ -135,11 +135,39 @@ def best_token_matches(query: str, pairs: list):
             continue
         liquidity = (p.get("liquidity") or {}).get("usd") or 0
         key = (gmgn_chain, address)
-        if key not in best or liquidity > best[key][0]:
-            best[key] = (liquidity, gmgn_chain, address, (base.get("symbol") or "").upper())
+        if key not in best or liquidity > best[key]["liquidity"]:
+            best[key] = {
+                "liquidity": liquidity,
+                "chain": gmgn_chain,
+                "address": address,
+                "symbol": (base.get("symbol") or "").upper(),
+                "name": base.get("name") or "",
+                "created_at": p.get("pairCreatedAt"),  # unix ms или None
+            }
 
-    ordered = sorted(best.values(), key=lambda x: x[0], reverse=True)
+    ordered = sorted(best.values(), key=lambda x: x["liquidity"], reverse=True)
     return ordered[:MAX_RESULTS]
+
+
+def format_liquidity(usd: float) -> str:
+    if usd >= 1_000_000:
+        return f"${usd / 1_000_000:.1f}M"
+    if usd >= 1_000:
+        return f"${usd / 1_000:.1f}K"
+    return f"${usd:.0f}"
+
+
+def format_age(created_at_ms):
+    if not created_at_ms:
+        return "возраст неизвестен"
+    days = (time.time() - created_at_ms / 1000) / 86400
+    if days < 1:
+        return "< 1 дня"
+    if days < 30:
+        return f"{int(days)} дн."
+    if days < 365:
+        return f"{int(days / 30)} мес."
+    return f"{days / 365:.1f} г."
 
 
 @app.route(WEBHOOK_PATH, methods=["POST"])
@@ -185,11 +213,16 @@ def webhook():
         send_message(chat_id, "Ничего не найдено по такому тикеру.")
         return "ok"
 
-    lines = [
-        f"{symbol} [{chain}]: https://gmgn.ai/{chain}/token/{address}"
-        for _, chain, address, symbol in matches
-    ]
-    send_message(chat_id, "\n".join(lines))
+    lines = []
+    for i, m in enumerate(matches, start=1):
+        liq = format_liquidity(m["liquidity"])
+        age = format_age(m["created_at"])
+        lines.append(
+            f"{i}. {m['name']} ({m['symbol']}) [{m['chain']}]\n"
+            f"   Ликвидность: {liq} · Возраст пары: {age}\n"
+            f"   https://gmgn.ai/{m['chain']}/token/{m['address']}"
+        )
+    send_message(chat_id, "\n\n".join(lines))
     return "ok"
 
 
@@ -212,3 +245,4 @@ set_webhook()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
+    
