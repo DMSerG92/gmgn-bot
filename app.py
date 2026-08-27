@@ -213,8 +213,21 @@ def webhook():
         send_message(chat_id, "Ничего не найдено по такому тикеру.")
         return "ok"
 
+    top = matches[0]
+    # "Настоящая" неоднозначность — когда у второго варианта ликвидность
+    # хотя бы 15% от лидера. Если разрыв огромный — не грузим деталями,
+    # просто отдаём лучший вариант максимально быстро.
+    is_ambiguous = len(matches) > 1 and matches[1]["liquidity"] >= 0.15 * top["liquidity"]
+
+    if not is_ambiguous:
+        send_message(
+            chat_id,
+            f"{top['symbol']} [{top['chain']}]: https://gmgn.ai/{top['chain']}/token/{top['address']}",
+        )
+        return "ok"
+
     lines = []
-    for i, m in enumerate(matches, start=1):
+    for i, m in enumerate(matches[:3], start=1):
         liq = format_liquidity(m["liquidity"])
         age = format_age(m["created_at"])
         lines.append(
@@ -222,7 +235,10 @@ def webhook():
             f"   Ликвидность: {liq} · Возраст пары: {age}\n"
             f"   https://gmgn.ai/{m['chain']}/token/{m['address']}"
         )
-    send_message(chat_id, "\n\n".join(lines))
+    send_message(
+        chat_id,
+        "Нашлось несколько похожих токенов, уточни какой нужен:\n\n" + "\n\n".join(lines),
+    )
     return "ok"
 
 
@@ -245,4 +261,3 @@ set_webhook()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
-    
